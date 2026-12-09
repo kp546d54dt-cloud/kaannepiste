@@ -1,0 +1,413 @@
+{
+ "huom": "Seurattu yhtiöjoukko v0. ISIN-tunnukset puuttuvat vielä (null): niitä ei arvata, vaan ne täydennetään tarkistetusta lähteestä. Joukko on Sijoitusassistentista riippumaton. ETF:t: segmentittömät (AIQ, BOTZ, CHAT, ARTY) lasketaan koko markkinan tasolla perheeseen 5, muut niiden segmenttiin.",
+ "vertailu": "SPY",
+ "segmentit": [
+  {
+   "id": 1,
+   "nimi": "Viranomaiset",
+   "perheet": [
+    7,
+    8
+   ]
+  },
+  {
+   "id": 2,
+   "nimi": "Loppukäyttäjät",
+   "perheet": [
+    3,
+    7
+   ]
+  },
+  {
+   "id": 3,
+   "nimi": "AI-sovellusten kehittäjät",
+   "perheet": [
+    5,
+    6,
+    7,
+    9
+   ]
+  },
+  {
+   "id": 4,
+   "nimi": "Kielimallien kehittäjät",
+   "perheet": [
+    3,
+    4,
+    9
+   ]
+  },
+  {
+   "id": 5,
+   "nimi": "Datakeskusoperaattorit",
+   "perheet": [
+    1,
+    4,
+    5,
+    9
+   ]
+  },
+  {
+   "id": 6,
+   "nimi": "AI-infran valmistajat",
+   "perheet": [
+    2,
+    5,
+    6,
+    9
+   ]
+  },
+  {
+   "id": 7,
+   "nimi": "Energian tuottajat",
+   "perheet": [
+    4,
+    8,
+    5,
+    9
+   ]
+  }
+ ],
+ "yhtiot": [
+  {
+   "ticker": "NOW",
+   "nimi": "ServiceNow",
+   "segmentit": [
+    3
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "CRM",
+   "nimi": "Salesforce",
+   "segmentit": [
+    3
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "ADBE",
+   "nimi": "Adobe",
+   "segmentit": [
+    3
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "PLTR",
+   "nimi": "Palantir",
+   "segmentit": [
+    3
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "SNOW",
+   "nimi": "Snowflake",
+   "segmentit": [
+    3
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "INTU",
+   "nimi": "Intuit",
+   "segmentit": [
+    3
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "WDAY",
+   "nimi": "Workday",
+   "segmentit": [
+    3
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "DDOG",
+   "nimi": "Datadog",
+   "segmentit": [
+    3
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "MSFT",
+   "nimi": "Microsoft",
+   "segmentit": [
+    5
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "AMZN",
+   "nimi": "Amazon",
+   "segmentit": [
+    5
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "GOOGL",
+   "nimi": "Alphabet",
+   "segmentit": [
+    5
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "META",
+   "nimi": "Meta Platforms",
+   "segmentit": [
+    5
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "ORCL",
+   "nimi": "Oracle",
+   "segmentit": [
+    5
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "CRWV",
+   "nimi": "CoreWeave",
+   "segmentit": [
+    5
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "NBIS",
+   "nimi": "Nebius",
+   "segmentit": [
+    5
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "EQIX",
+   "nimi": "Equinix",
+   "segmentit": [
+    5
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "DLR",
+   "nimi": "Digital Realty",
+   "segmentit": [
+    5
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "NVDA",
+   "nimi": "Nvidia",
+   "segmentit": [
+    6
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "AMD",
+   "nimi": "AMD",
+   "segmentit": [
+    6
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "AVGO",
+   "nimi": "Broadcom",
+   "segmentit": [
+    6
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "TSM",
+   "nimi": "TSMC (ADR)",
+   "segmentit": [
+    6
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "MU",
+   "nimi": "Micron",
+   "segmentit": [
+    6
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "000660.KS",
+   "nimi": "SK Hynix",
+   "segmentit": [
+    6
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "ASML",
+   "nimi": "ASML (ADR)",
+   "segmentit": [
+    6
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "MRVL",
+   "nimi": "Marvell",
+   "segmentit": [
+    6
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "ANET",
+   "nimi": "Arista Networks",
+   "segmentit": [
+    6
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "VRT",
+   "nimi": "Vertiv",
+   "segmentit": [
+    6
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "NOK",
+   "nimi": "Nokia (ADR)",
+   "segmentit": [
+    6,
+    7
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "BE",
+   "nimi": "Bloom Energy",
+   "segmentit": [
+    7
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "IREN",
+   "nimi": "IREN",
+   "segmentit": [
+    7,
+    5
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "WRT1V.HE",
+   "nimi": "Wärtsilä",
+   "segmentit": [
+    7
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "GEV",
+   "nimi": "GE Vernova",
+   "segmentit": [
+    7
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "CEG",
+   "nimi": "Constellation Energy",
+   "segmentit": [
+    7
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "VST",
+   "nimi": "Vistra",
+   "segmentit": [
+    7
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "TLN",
+   "nimi": "Talen Energy",
+   "segmentit": [
+    7
+   ],
+   "isin": null
+  },
+  {
+   "ticker": "NEE",
+   "nimi": "NextEra Energy",
+   "segmentit": [
+    7
+   ],
+   "isin": null
+  }
+ ],
+ "etf": [
+  {
+   "ticker": "AIQ",
+   "nimi": "Global X Artificial Intelligence & Technology ETF",
+   "segmentit": []
+  },
+  {
+   "ticker": "BOTZ",
+   "nimi": "Global X Robotics & Artificial Intelligence ETF",
+   "segmentit": []
+  },
+  {
+   "ticker": "CHAT",
+   "nimi": "Roundhill Generative AI & Technology ETF",
+   "segmentit": []
+  },
+  {
+   "ticker": "ARTY",
+   "nimi": "iShares Future AI & Tech ETF",
+   "segmentit": []
+  },
+  {
+   "ticker": "SMH",
+   "nimi": "VanEck Semiconductor ETF",
+   "segmentit": [
+    6
+   ]
+  },
+  {
+   "ticker": "SOXX",
+   "nimi": "iShares Semiconductor ETF",
+   "segmentit": [
+    6
+   ]
+  },
+  {
+   "ticker": "IGV",
+   "nimi": "iShares Expanded Tech-Software Sector ETF",
+   "segmentit": [
+    3
+   ]
+  },
+  {
+   "ticker": "GRID",
+   "nimi": "First Trust NASDAQ Clean Edge Smart Grid Infrastructure ETF",
+   "segmentit": [
+    7
+   ]
+  }
+ ]
+}

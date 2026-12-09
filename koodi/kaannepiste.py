@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+"""Käännepiste v0 – päivittäinen ajo.
+
+Hakee julkisen datan, laskee indikaattorit (perheet 4 ja 5), kokoaa käännetilat
+kolmella tasolla ja kirjoittaa A4-raportin, tilatiedoston sekä syötteen niinä
+päivinä, joina jokin kriteeri ylittyy. Kaikki luvut lasketaan tässä koodissa.
+
+Käyttö: python3 kaannepiste.py [--juuri /mnt/project-files/kaannepiste]
+"""
+import argparse, datetime as dt, hashlib, html, json, math, os, sys, time
+import numpy as np
+import pandas as pd
+import requests
+
+SKEEMAVERSIO = "1.0"
+UA = {"User-Agent": "Kaannepiste-tutkimusajo/0.1 (julkisen datan seuranta)"}
+FRED_SARJAT = {
+    "BAMLH0A0HYM2": "USA:n high yield -luottoriskilisä (ICE BofA OAS)",
+    "BAMLC0A4CBBB": "USA:n BBB-yrityslainojen luottoriskilisä (ICE BofA OAS)",
+}
+PERHEET = {1: "Investoinnit", 2: "Toimitusketju", 3: "Laskentakapasiteetin hinta",
+           4: "Rahoitus", 5: "Markkinan sisäinen rakenne", 6: "Sisäpiiri ja omistajat",
+           7: "Kieli ja narratiivi", 8: "Fyysiset rajoitteet", 9: "Markkinasentimentti"}
+TOTEUTETUT = {4, 5, 9}
+Z_RAJA = 2.0          # tarkkailu, kun |z| > 2
+KAANNE_PYSYY = 5      # muutosvauhdin merkin vaihdon pitää pysyä 5 kauppapäivää
+VARO_PERHEET = 3      # varoitus, kun >= 3 perhettä tarkkailussa samaan suuntaan
+VAHV_PAIVAT = 20      # vahvistus: varoitus pysynyt ~4 viikkoa + kurssitrendi kääntynyt
+HIST_IKKUNA = 756     # ~3 vuotta kauppapäiviä
+HIST_MIN = 250
+SARJA_PAIVAT = 130    # raportin aikasarjan pituus
+VOLYYMIT = {}
+OHLC = {}
+
+
+# ---------- haku ----------
+def hae_yahoo(ticker, raakadir):
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(ticker)}?range=5y&interval=1d"
+    for yritys in range(3):
+        try:
+            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+            r.raise_for_status()
+            d = r.json()["chart"]["result"][0]
+            break
+        except Exception as e:  # noqa
+            if yritys == 2:
+                print(f"  VIRHE {ticker}: {e}", file=sys.stderr)
+                return None, url
+            time.sleep(2)
+    ts = pd.to_datetime(d["timestamp"], unit="s", utc=True).tz_convert(d["meta"]["exchangeTimezoneName"])
+    q = d["indicators"]
+    close = q.get("adjclose", [{}])[0].get("adjclose") or q["quote"][0]["close"]
+    vol = pd.Series(q["quote"][0].get("volume"), index=pd.DatetimeIndex(ts.date), dtype=float)
+    s = pd.Series(close, index=pd.DatetimeIndex(ts.date), name=ticker, dtype=float)
+    vol = vol[s.notna()]
+    s = s.dropna()
+    vol = vol[~vol.index.duplicated(keep="last")]
+    s = s[~s.index.duplicated(keep="last")]
+    # Pudota kesken oleva päivä: käytetään vain suljettuja kauppapäiviä.
+    end = d["meta"].get("currentTradingPeriod", {}).get("regular", {}).get("end")
+    if end and time.time() < end and len(s):
+        paiva = pd.Timestamp(dt.datetime.fromtimestamp(end, dt.timezone.utc)
+                             .astimezone(ts.tz).date())
+        s = s[s.index != paiva]
+        vol = vol[vol.index != paiva]
+    VOLYYMIT[ticker] = vol
+    qq = q["quote"][0]
+    o = pd.DataFrame({k: qq.get(k) for k in ("open", "high", "low", "close")}, index=pd.DatetimeIndex(ts.date), dtype=float)
+    o = o[~o.index.duplicated(keep="last")].dropna()
+    OHLC[ticker] = o[o.index.isin(s.index)]
+    pd.DataFrame({"close": s, "volume": vol}).to_csv(os.path.join(raakadir, f"{ticker}.csv"))
+    return s, url
+
+
+def hae_fred(sarja, raakadir):
+    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sarja}"
+    # FRED katkaisee yhteyden tuntemattomalta User-Agentilta; curlin oletus toimii
+    import subprocess
+    teksti = None
+    for yritys in range(4):
+        r = subprocess.run(["curl", "-sS", "-f", "--http1.1", "-m", "30", url],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.startswith("observation_date"):
+            teksti = r.stdout
+            break
+        time.sleep(5 + 5 * yritys)
+    p_vm = os.path.join(raakadir, f"FRED_{sarja}.csv")
+    if teksti is None and os.path.exists(p_vm):
+        print(f"  FRED {sarja}: haku epäonnistui, käytetään edellistä tallennettua sarjaa", file=sys.stderr)
+        teksti = open(p_vm).read()
+    if teksti is None:
+        raise RuntimeError(f"FRED-haku epäonnistui: {r.stderr.strip()[:200]}")
+    p = os.path.join(raakadir, f"FRED_{sarja}.csv")
+    with open(p, "w") as f:
+        f.write(teksti)
+    df = pd.read_csv(p)
+    s = pd.to_numeric(df.iloc[:, 1], errors="coerce")
+    s.index = pd.to_datetime(df.iloc[:, 0])
+    return s.dropna(), url
+
+
+# ---------- laskenta ----------
+def zluku(s):
+    m = s.rolling(HIST_IKKUNA, min_periods=HIST_MIN).mean()
+    sd = s.rolling(HIST_IKKUNA, min_periods=HIST_MIN).std()
+    return (s - m) / sd
+
+
+def kaanne(s, jakso=20):
+    """Muutosvauhdin (jakso-päivän muutos) merkki vaihtunut ja pysynyt KAANNE_PYSYY päivää.
+    Palauttaa +1/-1 uuden suunnan päivinä, joina käänne on voimassa (enintään 10 pv), muuten 0."""
+    mv = np.sign(s.diff(jakso))
+    pysyva = mv.rolling(KAANNE_PYSYY).apply(lambda a: a[0] if (a == a[0]).all() and a[0] != 0 else 0, raw=True)
+    vaihto = (pysyva != 0) & (pysyva.shift(KAANNE_PYSYY) == -pysyva)
+    out = pd.Series(0.0, index=s.index)
+    out[vaihto] = pysyva[vaihto]
+    # käänteen merkintä on voimassa 10 kauppapäivää
+    return out.replace(0, np.nan).ffill(limit=10).fillna(0)
+
+
+def signaali(s, nimi, suunta_kerroin=1, jakso=20, z_ehto_kaanteelle=1.0):
+    """Palauttaa DataFramen: arvo, z, suunta (+1/-1/0), tila (1=tarkkailu, 0=ei).
+    suunta_kerroin=-1, jos sarjan nousu on markkinalle huono (esim. riskilisä)."""
+    z = zluku(s)
+    k = kaanne(s, jakso)
+    poikkeama = z.abs() > Z_RAJA
+    kaannos = (k != 0) & (z.abs() > z_ehto_kaanteelle)
+    suunta = np.where(poikkeama, np.sign(z), np.where(kaannos, k, 0)) * suunta_kerroin
+    df = pd.DataFrame({"arvo": s, "z": z, "suunta": suunta,
+                       "syy": np.where(poikkeama, "poikkeama", np.where(kaannos, "kaanne", ""))})
+    df["tila"] = (df["suunta"] != 0).astype(int)
+    df.attrs["nimi"] = nimi
+    return df
+
+
+def tekninen(c, v):
+    """Tekninen analyysi päiväkursseista. Palauttaa (nykytila-dict, volyymisignaali-df)."""
+    ma50, ma200 = c.rolling(50).mean(), c.rolling(200).mean()
+    d = c.diff()
+    nousu = d.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    lasku = (-d.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rsi = 100 - 100 / (1 + nousu / lasku)
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    macd_ero = macd - macd.ewm(span=9, adjust=False).mean()
+    risti = np.sign(ma50 - ma200)
+    huippu, pohja = c.rolling(252, min_periods=120).max(), c.rolling(252, min_periods=120).min()
+    tapahtumat = []
+    r20 = risti.iloc[-20:]
+    if r20.notna().all() and (r20.diff().fillna(0) != 0).any():
+        tapahtumat.append("kultainen risti (50 pv ka nousi 200 pv ka:n yli)" if r20.iloc[-1] > 0
+                          else "kuoleman risti (50 pv ka laski 200 pv ka:n alle)")
+    m5 = np.sign(macd_ero.iloc[-6:])
+    if (m5.diff().fillna(0) != 0).any():
+        tapahtumat.append("MACD kääntyi ylös" if m5.iloc[-1] > 0 else "MACD kääntyi alas")
+    r = float(rsi.iloc[-1])
+    if r > 70: tapahtumat.append(f"RSI {r:.0f} (yliostettu)")
+    if r < 30: tapahtumat.append(f"RSI {r:.0f} (ylimyyty)")
+    eh = float(c.iloc[-1] / huippu.iloc[-1] - 1) if pd.notna(huippu.iloc[-1]) else None
+    ep = float(c.iloc[-1] / pohja.iloc[-1] - 1) if pd.notna(pohja.iloc[-1]) else None
+    if eh is not None and eh > -0.02: tapahtumat.append("52 viikon huipun tuntumassa")
+    if ep is not None and ep < 0.02: tapahtumat.append("52 viikon pohjan tuntumassa")
+    volsig = None
+    if v is not None and v.notna().sum() > HIST_MIN:
+        v = v.reindex(c.index).fillna(0)
+        suhde = np.log((v.rolling(20).mean() + 1) / (v.rolling(250).mean() + 1))
+        volsig = zluku(suhde)
+        vz = volsig.iloc[-1]
+        if pd.notna(vz) and vz > Z_RAJA:
+            tapahtumat.append(f"poikkeava volyymi (z {vz:+.1f})")
+    tila = {"trendi": None if pd.isna(ma200.iloc[-1]) else ("ylös" if c.iloc[-1] > ma200.iloc[-1] else "alas"),
+            "rsi14": round(r, 1), "macd_suunta": "ylös" if macd_ero.iloc[-1] > 0 else "alas",
+            "etaisyys_52vk_huipusta": None if eh is None else round(eh * 100, 1),
+            "tapahtumat": tapahtumat}
+    # Volyymisignaali perheeseen 5: volyymipiikki (z > 2) yhdessä 20 pv kurssisuunnan kanssa
+    vsig = None
+    if volsig is not None:
+        suunta = np.where(volsig > Z_RAJA, np.sign(c.diff(20)), 0)
+        vsig = pd.DataFrame({"arvo": volsig, "z": volsig, "suunta": suunta,
+                             "syy": np.where(suunta != 0, "poikkeama", "")}, index=c.index)
+        vsig["tila"] = (vsig["suunta"] != 0).astype(int)
+    return tila, vsig
+
+
+def kynttilat(o):
+    """Tunnistaa käännekynttilät viimeiseltä kauppapäivältä (päiväkynttilät, raakakurssit).
+    Kuvio merkitään vain, jos sitä edeltää 10 pv trendi, jota se voisi kääntää."""
+    if o is None or len(o) < 15:
+        return []
+    a, b = o.iloc[-2], o.iloc[-1]
+    muutos = o["close"].iloc[-2] / o["close"].iloc[-12] - 1
+    trendi = np.sign(muutos) if abs(muutos) > 0.03 else 0  # vain selvä (>3 %) 10 pv trendi
+    runko = abs(b.close - b.open)
+    vali = b.high - b.low
+    if vali <= 0:
+        return []
+    ylav = b.high - max(b.open, b.close)
+    alav = min(b.open, b.close) - b.low
+    out = []
+    if trendi < 0 and a.close < a.open and b.close > b.open and b.open <= a.close and b.close >= a.open:
+        out.append("nouseva nieleva kynttilä laskun jälkeen")
+    if trendi > 0 and a.close > a.open and b.close < b.open and b.open >= a.close and b.close <= a.open:
+        out.append("laskeva nieleva kynttilä nousun jälkeen")
+    if trendi < 0 and alav >= 2 * runko and ylav <= 0.3 * vali and runko > 0:
+        out.append("vasara laskun jälkeen")
+    if trendi > 0 and ylav >= 2 * runko and alav <= 0.3 * vali and runko > 0:
+        out.append("tähdenlento nousun jälkeen")
+    if runko <= 0.05 * vali and abs(muutos) > 0.06 and not out:
+        out.append("doji " + ("nousun" if trendi > 0 else "laskun") + " jälkeen")
+    return out
+
+
+def perhetila(signaalit, paiva):
+    """Kokoaa perheen tilan päivälle: suunta = enemmistö tarkkailussa olevista signaaleista."""
+    summa = sum(int(s["suunta"].get(paiva, 0) or 0) for s in signaalit)
+    return int(np.sign(summa))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--juuri", default="/mnt/project-files/kaannepiste")
+    a = ap.parse_args()
+    J = a.juuri
+    raakadir = os.path.join(J, "data", "raaka")
+    os.makedirs(raakadir, exist_ok=True)
+    tulosdir = os.path.join(J, "tulokset")
+    os.makedirs(tulosdir, exist_ok=True)
+    conf = json.load(open(os.path.join(J, "koodi", "yhtiot.json")))
+    luotu = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    ajo_id = luotu.strftime("%Y%m%dT%H%M%SZ")
+    lokit = []
+
+    # --- haku ---
+    print("Haetaan kurssit...")
+    hinnat, lahteet = {}, {}
+    vert = conf["vertailu"]
+    for t in [vert, "^VIX", "^VIX3M"] + [y["ticker"] for y in conf["yhtiot"]] + [e["ticker"] for e in conf.get("etf", [])]:
+        s, url = hae_yahoo(t, raakadir)
+        lahteet[t] = url
+        if s is None or len(s) < 60:
+            lokit.append(f"Kurssit puuttuvat: {t}")
+            continue
+        hinnat[t] = s
+        time.sleep(0.3)
+    if vert not in hinnat:
+        sys.exit("Vertailuindeksin kurssit puuttuvat, ajo keskeytetään.")
+    kal = hinnat[vert].index
+    P = pd.DataFrame({t: s.reindex(s.index.union(kal)).ffill().reindex(kal) for t, s in hinnat.items()})
+    data_paiva = kal[-1]
+
+    print("Haetaan FRED...")
+    fred = {}
+    for sid in FRED_SARJAT:
+        try:
+            s, url = hae_fred(sid, raakadir)
+            fred[sid] = s.reindex(s.index.union(kal)).ffill().reindex(kal)
+            lahteet[sid] = url
+        except Exception as e:
+            lokit.append(f"FRED-sarja puuttuu: {sid} ({e})")
+
+    # --- yhtiötason signaalit (perhe 5: suhteellinen vahvuus) ---
+    spy = P[vert]
+    yhtio_sig, yhtio_vol, ta_tila = {}, {}, {}
+    for y in conf["yhtiot"]:
+        t = y["ticker"]
+        if t not in P:
+            continue
+        rs = np.log(P[t] / P[t].shift(63)) - np.log(spy / spy.shift(63))
+        yhtio_sig[t] = signaali(rs, f"{t} suhteellinen vahvuus 63 pv vs. {vert}")
+        ta, vsig = tekninen(P[t], VOLYYMIT.get(t))
+        ta["tapahtumat"] += kynttilat(OHLC.get(t))
+        ta_tila[t] = ta
+        if vsig is not None:
+            vsig.attrs.update(nimi=f"{t} volyymipiikki (20 pv / 250 pv, z) kurssin suuntaan")
+            yhtio_vol[t] = vsig
+
+    # --- ETF-signaalit (perhe 5): suhteellinen vahvuus ---
+    etf_sig = {}
+    for et in conf.get("etf", []):
+        t = et["ticker"]
+        if t not in P:
+            continue
+        rs = np.log(P[t] / P[t].shift(63)) - np.log(spy / spy.shift(63))
+        d = signaali(rs, f"{t} (ETF) suhteellinen vahvuus 63 pv vs. {vert}")
+        d.attrs.update(tunnus=f"F5-ETF-{t}", lahde=lahteet[t])
+        etf_sig[t] = (et, d)
+        ta_tila[t], _ = tekninen(P[t], VOLYYMIT.get(t))
+        ta_tila[t]["tapahtumat"] += kynttilat(OHLC.get(t))
+    markkina_etf = [d for et, d in etf_sig.values() if not et["segmentit"]]
+
+    # --- segmenttitason signaalit ---
+    seg_perhe_sig = {}   # (seg, perhe) -> [signaali-df]
+    seg_trendi = {}      # seg -> +1/-1 kurssitrendi (tasapainoindeksi vs 200 pv ka)
+    # perhe 4: markkinatason rahoitussignaalit, sama kaikille perheen 4 segmenteille
+    rah = [signaali(fred[s], FRED_SARJAT[s], suunta_kerroin=-1) for s in fred]
+    for k, sid in zip(rah, fred):
+        k.attrs["lahde"] = lahteet[sid]
+        k.attrs["tunnus"] = f"F4-{sid}"
+    # perhe 9: markkinasentimentti (markkinatason signaalit)
+    sent = []
+    if "^VIX" in P:
+        v = signaali(P["^VIX"], "VIX-indeksi: S&P 500 -optioiden odotettu heilunta", suunta_kerroin=-1)
+        v.attrs.update(tunnus="F9-VIX", lahde=lahteet["^VIX"])
+        sent.append(v)
+        if "^VIX3M" in P:
+            r = signaali(P["^VIX"] / P["^VIX3M"], "VIX / VIX3M: lyhyen ja 3 kk volatiliteetin suhde (yli 1 = pelkoreaktio)", suunta_kerroin=-1)
+            r.attrs.update(tunnus="F9-VIX-VIX3M", lahde=lahteet["^VIX3M"])
+            sent.append(r)
+    for seg in conf["segmentit"]:
+        sid = seg["id"]
+        jasenet = [y["ticker"] for y in conf["yhtiot"] if sid in y["segmentit"] and y["ticker"] in P]
+        if 4 in seg["perheet"] and rah:
+            seg_perhe_sig[(sid, 4)] = rah
+        if 9 in seg["perheet"] and sent:
+            seg_perhe_sig[(sid, 9)] = sent
+        if 5 in seg["perheet"] and len(jasenet) >= 3:
+            X = P[jasenet]
+            leveys = (X > X.rolling(50).mean()).sum(axis=1) / X.notna().sum(axis=1) * 100
+            leveys[X.rolling(50).mean().notna().sum(axis=1) < 3] = np.nan
+            tuotot = np.log(X / X.shift(1)).mean(axis=1).fillna(0)
+            ind = np.exp(tuotot.cumsum())
+            rs = np.log(ind / ind.shift(63)) - np.log(spy / spy.shift(63))
+            s1 = signaali(leveys, f"Seg {sid} laajuus: osuus yhtiöistä 50 pv keskiarvon yläpuolella (%)")
+            s2 = signaali(rs, f"Seg {sid} tasapainoindeksin suhteellinen vahvuus 63 pv vs. {vert}")
+            s1.attrs.update(tunnus=f"F5-S{sid}-laajuus", lahde="Yahoo Finance päiväkurssit")
+            s2.attrs.update(tunnus=f"F5-S{sid}-rs", lahde="Yahoo Finance päiväkurssit")
+            seg_perhe_sig[(sid, 5)] = [s1, s2] + [d for et, d in etf_sig.values() if sid in et["segmentit"]]
+            seg_trendi[sid] = np.sign(ind - ind.rolling(200).mean())
+
+    # --- tilat ajassa ---
+    paivat = kal[-SARJA_PAIVAT:]
+    VAIHE = {0: "neutraali", 1: "tarkkailu", 2: "varoitus", 3: "vahvistettu"}
+    SUUNTA = {1: "ylös", -1: "alas", 0: "neutraali"}
+    hist_rivit = []
+    seg_tila_hist = {seg["id"]: [] for seg in conf["segmentit"]}
+    mk_varo_hist = []
+    for p in paivat:
+        rivi = {"paiva": p.date().isoformat()}
+        segtilat = []
+        kaikki_parit = []
+        for seg in conf["segmentit"]:
+            sid = seg["id"]
+            perheet = [(f, seg_perhe_sig[(sid, f)]) for f in seg["perheet"] if (sid, f) in seg_perhe_sig]
+            suunnat = [perhetila(sigs, p) for f, sigs in perheet]
+            kaikki_parit += suunnat
+            ylos, alas = suunnat.count(1), suunnat.count(-1)
+            n = len(suunnat)
+            if n == 0:
+                rivi[f"seg{sid}"] = None
+                seg_tila_hist[sid].append((None, 0, 0))
+                continue
+            suunta = 1 if ylos > alas else (-1 if alas > ylos else 0)
+            maara = max(ylos, alas) if suunta else 0
+            indeksi = round(100 * maara / n)
+            vaihe = 2 if maara >= VARO_PERHEET else (1 if maara >= 1 else 0)
+            h = seg_tila_hist[sid]
+            if vaihe == 2 and len(h) >= VAHV_PAIVAT and all(x[1] >= 2 and x[2] == suunta for x in h[-VAHV_PAIVAT:]) \
+                    and sid in seg_trendi and seg_trendi[sid].get(p, 0) == suunta:
+                vaihe = 3
+            h.append((indeksi, vaihe, suunta))
+            rivi[f"seg{sid}"] = indeksi * (suunta if suunta else 1)
+            segtilat.append((vaihe, suunta))
+        if markkina_etf:
+            kaikki_parit.append(perhetila(markkina_etf, p))
+        ylos, alas = kaikki_parit.count(1), kaikki_parit.count(-1)
+        msuunta = 1 if ylos > alas else (-1 if alas > ylos else 0)
+        mindeksi = round(100 * max(ylos, alas) / len(kaikki_parit)) if kaikki_parit and msuunta else 0
+        varo = [s for v, s in segtilat if v >= 2]
+        if varo.count(-1) >= 3 or varo.count(1) >= 3:
+            mvaihe = 2
+            if len(mk_varo_hist) >= VAHV_PAIVAT and all(mk_varo_hist[-VAHV_PAIVAT:]):
+                mvaihe = 3
+        elif any(v >= 1 for v, s in segtilat):
+            mvaihe = 1
+        else:
+            mvaihe = 0
+        mk_varo_hist.append(mvaihe >= 2)
+        rivi.update(markkina=mindeksi * (msuunta if msuunta else 1), markkina_vaihe=mvaihe, markkina_suunta=msuunta)
+        hist_rivit.append(rivi)
+    hist = pd.DataFrame(hist_rivit)
+    hist.to_csv(os.path.join(J, "data", "historia.csv"), index=False)
+
+    # --- yhtiötilat (nyt ja edellinen päivä) ---
+    def yhtio_tila(t, p):
+        sigs = [yhtio_sig[t]] + ([yhtio_vol[t]] if t in yhtio_vol else [])
+        su = perhetila(sigs, p)
+        return {"suunta": SUUNTA[su], "vaihe": VAIHE[1 if su else 0]}
+
+    nyt, ed = paivat[-1], paivat[-2]
+
+    def sig_json(df, p, tunnus, lahde):
+        r = df.loc[p]
+        return {"tunnus": tunnus, "perhe": None, "nimi": df.attrs.get("nimi"),
+                "arvo": None if pd.isna(r["arvo"]) else round(float(r["arvo"]), 4),
+                "z": None if pd.isna(r["z"]) else round(float(r["z"]), 2),
+                "suunta": SUUNTA[int(r["suunta"])], "vaihe": VAIHE[int(r["tila"])],
+                "syy": r["syy"] or None, "havaintopaiva": p.date().isoformat(), "lahde": lahde,
+                "lainaus": None}
+
+    yhtiot_out = []
+    for y in conf["yhtiot"]:
+        t = y["ticker"]
+        if t not in yhtio_sig:
+            continue
+        sj = sig_json(yhtio_sig[t], nyt, f"F5-{t}-rs", lahteet[t])
+        sj["perhe"] = 5
+        sigs = [sj]
+        if t in yhtio_vol:
+            vj = sig_json(yhtio_vol[t], nyt, f"F5-{t}-vol", lahteet[t])
+            vj["perhe"] = 5
+            sigs.append(vj)
+        yhtiot_out.append({"isin": y["isin"], "nimi": y["nimi"], "ticker": t, "segmentit": y["segmentit"],
+                           "tila": yhtio_tila(t, nyt), "signaalit": sigs, "tekninen": ta_tila.get(t)})
+
+    etf_out = []
+    for t, (et, d) in etf_sig.items():
+        sj = sig_json(d, nyt, d.attrs["tunnus"], d.attrs["lahde"])
+        sj["perhe"] = 5
+        etf_out.append({"ticker": t, "nimi": et["nimi"], "segmentit": et["segmentit"] or "koko markkina",
+                        "signaalit": [sj], "tekninen": ta_tila.get(t)})
+    segmentit_out, seg_signaalit_out = [], []
+    for seg in conf["segmentit"]:
+        sid = seg["id"]
+        idx, vaihe, suunta = seg_tila_hist[sid][-1]
+        tot = [f for f in seg["perheet"] if (sid, f) in seg_perhe_sig]
+        segmentit_out.append({"tunnus": sid, "nimi": seg["nimi"], "kaanneindeksi": idx,
+                              "suunta": SUUNTA[suunta], "vaihe": VAIHE[vaihe],
+                              "perheet": seg["perheet"], "lasketut_perheet": tot,
+                              "kattavuus": f"{len(tot)}/{len(seg['perheet'])}"})
+        for f in tot:
+            for s in seg_perhe_sig[(sid, f)]:
+                sj = sig_json(s, nyt, s.attrs["tunnus"], s.attrs["lahde"])
+                sj["perhe"] = f
+                sj["segmentti"] = sid
+                seg_signaalit_out.append(sj)
+
+    # --- ylitykset: vaiheen tai suunnan muutos edelliseen kauppapäivään ---
+    ylitykset = []
+    m_nyt, m_ed = hist.iloc[-1], hist.iloc[-2]
+    if (m_nyt.markkina_vaihe, m_nyt.markkina_suunta) != (m_ed.markkina_vaihe, m_ed.markkina_suunta):
+        ylitykset.append({"taso": "markkina", "kohde": "Koko tekoälymarkkina",
+                          "ennen": f"{VAIHE[int(m_ed.markkina_vaihe)]} / {SUUNTA[int(m_ed.markkina_suunta)]}",
+                          "jalkeen": f"{VAIHE[int(m_nyt.markkina_vaihe)]} / {SUUNTA[int(m_nyt.markkina_suunta)]}"})
+    for seg in conf["segmentit"]:
+        h = seg_tila_hist[seg["id"]]
+        if h[-1][0] is None:
+            continue
+        if h[-1][1:] != h[-2][1:]:
+            ylitykset.append({"taso": "segmentti", "kohde": f"{seg['id']} {seg['nimi']}",
+                              "ennen": f"{VAIHE[h[-2][1]]} / {SUUNTA[h[-2][2]]}",
+                              "jalkeen": f"{VAIHE[h[-1][1]]} / {SUUNTA[h[-1][2]]}"})
+    for y in yhtiot_out:
+        e, n = yhtio_tila(y["ticker"], ed), y["tila"]
+        if e != n:
+            ylitykset.append({"taso": "yritys", "kohde": f"{y['nimi']} ({y['ticker']})",
+                              "ennen": f"{e['vaihe']} / {e['suunta']}", "jalkeen": f"{n['vaihe']} / {n['suunta']}"})
+
+    JARJ = {v: k for k, v in VAIHE.items()}
+    muutokset = ylitykset
+    def on_ylitys(m):
+        ev, es = m["ennen"].split(" / ")
+        nv, ns = m["jalkeen"].split(" / ")
+        # Yrityksen yksittäinen tarkkailusignaali näkyy A4:ssä, mutta syötteen kriteeriksi
+        # yritystasolla vaaditaan vähintään varoitus.
+        raja = 2 if m["taso"] == "yritys" else 1
+        return JARJ[nv] >= raja and (JARJ[nv] > JARJ[ev] or ns != es)
+    ylitykset = [m for m in muutokset if on_ylitys(m)]
+
+    markkina_out = {"kaanneindeksi": int(abs(m_nyt.markkina)), "suunta": SUUNTA[int(m_nyt.markkina_suunta)],
+                    "vaihe": VAIHE[int(m_nyt.markkina_vaihe)],
+                    "perhetilat": {}}
+    for f in sorted(TOTEUTETUT):
+        su = [perhetila(v, nyt) for (sid, ff), v in seg_perhe_sig.items() if ff == f]
+        if su:
+            sm = int(np.sign(sum(su)))
+            markkina_out["perhetilat"][str(f)] = {"nimi": PERHEET[f], "suunta": SUUNTA[sm],
+                                                  "vaihe": VAIHE[1 if sm else 0]}
+    paiva_str = data_paiva.date().isoformat()
+    tulos = {"skeemaversio": SKEEMAVERSIO, "ajo_id": ajo_id, "luotu": luotu.isoformat(),
+             "datapaiva": paiva_str, "markkina": markkina_out, "segmentit": segmentit_out,
+             "segmenttisignaalit": seg_signaalit_out, "yhtiot": yhtiot_out, "etf": etf_out, "ylitykset": ylitykset, "vaihemuutokset": muutokset,
+             "huomiot": lokit + ["v0: toteutettu perheet 4, 5 ja 9; ISIN-tunnukset puuttuvat; kynnysarvot kalibroimatta."]}
+
+    julkaistu = None
+    if ylitykset:
+        nimi = f"kaannepiste_{paiva_str}.json"
+        p = os.path.join(tulosdir, nimi)
+        sisalto = json.dumps(tulos, ensure_ascii=False, indent=1).encode()
+        open(p, "wb").write(sisalto)
+        open(p + ".sha256", "w").write(f"{hashlib.sha256(sisalto).hexdigest()}  {nimi}\n")
+        julkaistu = nimi
+    tila = {"skeemaversio": SKEEMAVERSIO, "ajopaiva": luotu.date().isoformat(), "luotu": luotu.isoformat(),
+            "datapaiva": paiva_str, "ylityksia": len(ylitykset), "syote": julkaistu}
+    json.dump(tila, open(os.path.join(tulosdir, "tila.json"), "w"), ensure_ascii=False, indent=1)
+
+    raportti = tee_raportti(tulos, hist, conf, julkaistu)
+    rp = os.path.join(tulosdir, f"raportti_{paiva_str}.html")
+    open(rp, "w").write(raportti)
+    # A4-PDF tulostusta varten (headless Chrome, jos saatavilla)
+    import shutil, subprocess
+    chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+    if chrome:
+        import re
+        d = subprocess.run([chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--dump-dom", "file://" + rp],
+                           capture_output=True, text=True, timeout=120)
+        if d.returncode == 0 and 'class="sivu"' in d.stdout:
+            valmis = re.sub(r'<script id="sovitus">.*?</script>', "", d.stdout, flags=re.S)
+            open(rp, "w").write("<!DOCTYPE html>" + valmis)
+        else:
+            lokit.append("Sivulle sovitus epäonnistui")
+        pdf = rp[:-5] + ".pdf"
+        subprocess.run([chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-pdf-header-footer",
+                        f"--print-to-pdf={pdf}", "file://" + rp], capture_output=True, timeout=120)
+        if not os.path.exists(pdf):
+            lokit.append("PDF:n teko epäonnistui")
+    else:
+        lokit.append("Chrome puuttuu, PDF jäi tekemättä")
+    print(json.dumps({"raportti": rp, "syote": julkaistu, "ylityksia": len(ylitykset),
+                      "markkina": markkina_out, "lokit": lokit}, ensure_ascii=False))
+
+
+# ---------- A4-raportti ----------
+def pikkukaavio(arvot, paivat, otsikko, leveys=220, korkeus=70):
+    """Yksi pieni aikasarja: käänneindeksi -100..100 (etumerkki = suunta)."""
+    pad_l, pad_r, pad_t, pad_b = 26, 6, 16, 14
+    w, h = leveys - pad_l - pad_r, korkeus - pad_t - pad_b
+    n = len(arvot)
+    def y(v): return pad_t + h / 2 - (v / 100) * (h / 2)
+    def x(i): return pad_l + w * i / max(n - 1, 1)
+    osat = [f'<svg viewBox="0 0 {leveys} {korkeus}" width="{leveys}" height="{korkeus}" role="img" '
+            f'aria-label="{html.escape(otsikko)}">',
+            f'<text x="2" y="10" class="ot">{html.escape(otsikko)}</text>']
+    for v, lab in ((100, "+100"), (0, "0"), (-100, "−100")):
+        osat.append(f'<line x1="{pad_l}" x2="{pad_l + w}" y1="{y(v):.1f}" y2="{y(v):.1f}" class="{"nolla" if v == 0 else "ruud"}"/>'
+                    f'<text x="{pad_l - 3}" y="{y(v) + 3:.1f}" class="ak" text-anchor="end">{lab}</text>')
+    if all(a is None or (isinstance(a, float) and math.isnan(a)) for a in arvot):
+        osat.append(f'<text x="{pad_l + w / 2}" y="{pad_t + h / 2 + 3}" class="ak" text-anchor="middle">ei dataa v0:ssa</text>')
+    else:
+        pts = " ".join(f"{x(i):.1f},{y(v):.1f}" for i, v in enumerate(arvot) if v is not None and not (isinstance(v, float) and math.isnan(v)))
+        osat.append(f'<polyline points="{pts}" class="viiva"/>')
+        vi = arvot[-1]
+        osat.append(f'<circle cx="{x(n - 1):.1f}" cy="{y(vi):.1f}" r="2.5" class="piste"><title>{paivat[-1]}: {vi:+.0f}</title></circle>')
+    osat.append(f'<text x="{pad_l}" y="{korkeus - 2}" class="ak">{paivat[0]}</text>'
+                f'<text x="{pad_l + w}" y="{korkeus - 2}" class="ak" text-anchor="end">{paivat[-1]}</text></svg>')
+    return "".join(osat)
+
+
+def tee_raportti(t, hist, conf, julkaistu):
+    e = html.escape
+    paivat = hist["paiva"].tolist()
+    kaaviot = [pikkukaavio(hist["markkina"].astype(float).tolist(), paivat, "Koko tekoälymarkkina")]
+    for s in conf["segmentit"]:
+        kaaviot.append(pikkukaavio(hist[f"seg{s['id']}"].astype(float).tolist(), paivat, f"{s['id']} {s['nimi']}"))
+    seg_rivit = "".join(
+        f"<tr><td>{s['tunnus']}</td><td>{e(s['nimi'])}</td><td class='n'>{'' if s['kaanneindeksi'] is None else s['kaanneindeksi']}</td>"
+        f"<td>{e(s['suunta'])}</td><td>{e(s['vaihe'])}</td><td class='n'>{s['kattavuus']}</td></tr>" for s in t["segmentit"])
+    yl = t["ylitykset"]
+    yl_rivit = "".join(f"<tr><td>{e(y['taso'])}</td><td>{e(y['kohde'])}</td><td>{e(y['ennen'])}</td><td>{e(y['jalkeen'])}</td><td>{'kyllä' if y in yl else ''}</td></tr>" for y in t["vaihemuutokset"]) \
+        or "<tr><td colspan='5'>Ei vaihemuutoksia edelliseen kauppapäivään.</td></tr>"
+    aktiiviset = [s for s in t["segmenttisignaalit"] if s["vaihe"] != "neutraali"]
+    aktiiviset += [dict(sig, kohde=f"{x['ticker']} (ETF, koko markkina)") for x in t["etf"] if x["segmentit"] == "koko markkina" for sig in x["signaalit"] if sig["vaihe"] != "neutraali"]
+    aktiiviset += [dict(sig, kohde=y["nimi"]) for y in t["yhtiot"] for sig in y["signaalit"] if sig["vaihe"] != "neutraali"]
+    sig_rivit = "".join(
+        f"<tr><td>{e(s.get('kohde') or 'Segmentti ' + str(s.get('segmentti')))}</td><td>{s['perhe']}</td><td>{e(s['nimi'] or '')}</td>"
+        f"<td class='n'>{'' if s['z'] is None else f'{s['z']:+.1f}'}</td><td>{e(s['suunta'])}</td><td>{'poikkeama' if s['syy'] == 'poikkeama' else 'muutosvauhti kääntyi'}</td>"
+        f"<td><a href='{e(s['lahde'])}'>lähde</a></td></tr>" for s in aktiiviset) \
+        or "<tr><td colspan='7'>Ei tarkkailussa olevia signaaleja.</td></tr>"
+    def pros(v): return "" if v is None else f"{v:+.0f} %"
+    ta_rivit = "".join(
+        f"<tr><td>{e(x['nimi'] if 'isin' in x else x['ticker'] + ' (ETF)')}</td><td>{e(x['tekninen']['trendi'] or '')}</td>"
+        f"<td class='n'>{x['tekninen']['rsi14']:.0f}</td><td class='n'>{pros(x['tekninen']['etaisyys_52vk_huipusta'])}</td>"
+        f"<td>{e('; '.join(x['tekninen']['tapahtumat']))}</td></tr>"
+        for x in t["yhtiot"] + t["etf"] if x.get("tekninen") and x["tekninen"]["tapahtumat"]) \
+        or "<tr><td colspan='5'>Ei teknisiä tapahtumia.</td></tr>"
+    m = t["markkina"]
+    return f"""<!DOCTYPE html><html lang="fi"><head><meta charset="utf-8">
+<title>Käännepiste {t['datapaiva']}</title>
+<style>
+@page {{ size: A4; margin: 0; }}
+html, body {{ margin: 0; padding: 0; }}
+body {{ font: 9.5pt/1.35 -apple-system, "Helvetica Neue", Arial, sans-serif; color:#1f2328; background:#e9ecef; }}
+.sivu {{ width: 210mm; height: 296mm; padding: 12mm; box-sizing: border-box; overflow: hidden; background: #fff;
+         margin: 8mm auto; box-shadow: 0 1px 4px rgba(0,0,0,.2); page-break-after: always; break-after: page; }}
+.sivu:last-of-type {{ page-break-after: auto; break-after: auto; }}
+.sisus {{ width: 186mm; }}
+@media print {{ html, body {{ background:#fff; width: 210mm; }} .sivu {{ margin: 0; box-shadow: none; }} }}
+.grid svg {{ width: 100%; height: auto; }}
+tr {{ break-inside: avoid; }} h2 {{ break-after: avoid; }}
+h1 {{ font-size: 15pt; margin: 0 0 2px; }} h2 {{ font-size: 10.5pt; margin: 10px 0 4px; }}
+.meta {{ color:#59636e; font-size: 8.5pt; }}
+.tiili {{ display:inline-block; border:1px solid #d0d7de; border-radius:6px; padding:6px 10px; margin:6px 8px 0 0; }}
+.tiili b {{ font-size: 16pt; display:block; }}
+.grid {{ display:grid; grid-template-columns: repeat(3, 1fr); gap: 4px 8px; }}
+svg .ot {{ font-size: 8px; font-weight:600; fill:#1f2328; }} svg .ak {{ font-size: 6.5px; fill:#59636e; }}
+svg .ruud {{ stroke:#eaeef2; stroke-width:.6; }} svg .nolla {{ stroke:#8c959f; stroke-width:.6; }}
+svg .viiva {{ fill:none; stroke:#2f5fa7; stroke-width:1.5; stroke-linejoin:round; }} svg .piste {{ fill:#2f5fa7; stroke:#fff; stroke-width:1; }}
+table {{ border-collapse: collapse; width:100%; font-size: 8.5pt; }}
+th, td {{ border-bottom:1px solid #eaeef2; padding:2px 4px; text-align:left; vertical-align:top; }}
+th {{ color:#59636e; font-weight:600; }} td.n {{ text-align:right; font-variant-numeric: tabular-nums; }}
+.huom {{ font-size: 8pt; color:#59636e; }}
+</style></head><body>
+<section class="sivu"><div class="sisus">
+<h1>Käännepiste · heikot signaalit</h1>
+<div class="meta">Data {t['datapaiva']} (Yhdysvaltain pörssin sulkemiseen asti) · ajo {e(t['luotu'])} UTC · vain julkista dataa · tarkkailutieto, ei sijoitusneuvontaa</div>
+<div class="tiili">Koko markkinan käänneindeksi<b>{m['kaanneindeksi']}</b>{e(m['suunta'])} · {e(m['vaihe'])}</div>
+<div class="tiili">Kriteeriylityksiä<b>{len(yl)}</b>{'syöte ' + e(julkaistu) if julkaistu else 'ei syötettä'}</div>
+<h2>Käänneindeksi aikasarjana ({len(paivat)} kauppapäivää)</h2>
+<div class="huom">Asteikko −100…+100: luku kertoo, kuinka suuri osa lasketuista indikaattoriperheistä on tarkkailussa samaan suuntaan; etumerkki on suunta (+ ylös, − alas).</div>
+<div class="grid">{''.join(kaaviot)}</div>
+<h2>Segmentit</h2>
+<table><tr><th>#</th><th>Segmentti</th><th>Indeksi</th><th>Suunta</th><th>Vaihe</th><th>Perheitä laskettu</th></tr>{seg_rivit}</table>
+<h2>Päivän vaihemuutokset</h2>
+<table><tr><th>Taso</th><th>Kohde</th><th>Ennen</th><th>Nyt</th><th>Kriteeriylitys</th></tr>{yl_rivit}</table>
+<h2>Tarkkailussa olevat signaalit</h2>
+<table><tr><th>Kohde</th><th>Perhe</th><th>Signaali</th><th>z</th><th>Suunta</th><th>Peruste</th><th>Lähde</th></tr>{sig_rivit}</table>
+</div></section>
+<section class="sivu"><div class="sisus">
+<h1>Käännepiste · liite {t['datapaiva']}</h1>
+<h2>Tekninen analyysi: päivän tapahtumat</h2>
+<div class="huom">Ristit 20 kauppapäivän, MACD-käänteet 5 kauppapäivän sisältä. Trendi = kurssi 200 pv keskiarvon ylä- tai alapuolella. Tekninen analyysi on myöhään reagoiva: trendiä käytetään vahvistusvaiheessa, volyymipiikki voi nostaa yhtiön tarkkailuun, RSI, ristit ja kynttiläkuviot (päiväkynttilät; edellyttää yli 3 %:n 10 pv trendiä, doji yli 6 %:n) ovat taustatietoa.</div>
+<table><tr><th>Kohde</th><th>Trendi</th><th>RSI</th><th>52 vk huipusta</th><th>Tapahtumat</th></tr>{ta_rivit}</table>
+<h2>Kattavuus ja rajoitukset (v0)</h2>
+<div class="huom">Lasketut perheet: 4 Rahoitus (FRED, ICE BofA -luottoriskilisät), 9 Markkinasentimentti (VIX ja VIX/VIX3M, Yahoo Finance) ja 5 Markkinan sisäinen rakenne (Yahoo Finance päiväkurssit). Perheet 1–3 ja 6–8 eivät ole vielä mukana, joten segmentit 1 ja 2 jäävät ilman dataa, ja varoitus (vähintään 3 perhettä samaan suuntaan) on mahdollinen vain segmenteissä 5 ja 7. Kynnykset (|z| &gt; 2, muutosvauhdin merkin vaihto pysynyt 5 pv) ovat kalibroimattomia ehdotuksia. Perheeseen 5 kuuluvat myös AI-ETF:t: AIQ, BOTZ, CHAT ja ARTY koko markkinan tasolla, SMH ja SOXX infrassa, IGV sovelluksissa ja GRID energiassa. Ei-USD-osakkeiden suhteellinen vahvuus sisältää valuuttavaikutuksen. {' '.join(e(h) for h in t['huomiot'])}</div>
+</div></section>
+<script id="sovitus">
+document.querySelectorAll('.sivu .sisus').forEach(function (el) {{
+  var mm = 3.7795, vara = 273 * mm, h = el.scrollHeight;
+  if (h > vara) {{ el.style.zoom = (Math.floor(vara / h * 1000) / 1000).toString(); }}
+}});
+</script>
+</body></html>"""
+
+
+if __name__ == "__main__":
+    main()
