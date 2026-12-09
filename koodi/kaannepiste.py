@@ -589,7 +589,7 @@ def kipinakaavio(arvot, leveys=200, korkeus=22):
 def tee_raportti(t, hist, conf, julkaistu):
     e = html.escape
     VJ = {"neutraali": 0, "tarkkailu": 1, "varoitus": 2, "vahvistettu": 3}
-    NUOLI = {"ylös": "▲", "alas": "▼", "neutraali": "–"}
+    NUOLI = {"ylös": "▲", "alas": "▼", "neutraali": ""}
     m = t["markkina"]
     n = len(hist)
     viikko = hist.iloc[-6] if n > 6 else hist.iloc[0]
@@ -637,6 +637,50 @@ def tee_raportti(t, hist, conf, julkaistu):
     yl = t["ylitykset"]
     kommentit.append(f"Kriteeriylityksiä {len(yl)}: " + ("syöte " + julkaistu + " tehty." if julkaistu else "syötettä ei tehty."))
     komm_html = "".join(f"<li>{c}</li>" for c in kommentit)
+
+    # ---- kojelauta: mittaritaulu + segmenttiruudut + perhemerkit ----
+    def mittari(arvo_s):
+        # puoliympyrä −100 (vasen, alas) … +100 (oikea, ylös); osoitin etumerkilliseen arvoon
+        cx, cy, r = 90, 80, 66
+        def piste(v, rr):
+            a = math.pi * (1 - (v + 100) / 200)
+            return cx + rr * math.cos(a), cy - rr * math.sin(a)
+        o = ['<svg viewBox="0 0 180 104" width="100%">']
+        # vyöhykkeet: tarkkailualueet viivoitettuna, keskialue tyhjä
+        for v0, v1, lk in ((-100, -1, "tark"), (1, 100, "tark")):
+            x0, y0 = piste(v0, r); x1, y1 = piste(v1, r)
+            x2, y2 = piste(v1, r - 14); x3, y3 = piste(v0, r - 14)
+            o.append(f'<path d="M{x0:.1f},{y0:.1f} A{r},{r} 0 0 1 {x1:.1f},{y1:.1f} L{x2:.1f},{y2:.1f} A{r - 14},{r - 14} 0 0 0 {x3:.1f},{y3:.1f} Z" class="{lk}" opacity=".55"/>')
+        x0, y0 = piste(-100, r); x1, y1 = piste(100, r)
+        o.append(f'<path d="M{x0:.1f},{y0:.1f} A{r},{r} 0 0 1 {x1:.1f},{y1:.1f}" fill="none" stroke="#111" stroke-width="1.2"/>')
+        for v, lab in ((-100, "−100"), (-50, ""), (0, "0"), (50, ""), (100, "+100")):
+            xa, ya = piste(v, r); xb, yb = piste(v, r + 5)
+            o.append(f'<line x1="{xa:.1f}" y1="{ya:.1f}" x2="{xb:.1f}" y2="{yb:.1f}" stroke="#111" stroke-width="1"/>')
+            if lab:
+                xt, yt = piste(v, r + 13)
+                o.append(f'<text x="{xt:.1f}" y="{yt + 3:.1f}" text-anchor="middle" class="mk">{lab}</text>')
+        o.append(f'<text x="{cx - r + 4}" y="{cy + 14}" class="mk">▼ alas</text><text x="{cx + r - 4}" y="{cy + 14}" text-anchor="end" class="mk">ylös ▲</text>')
+        xn, yn = piste(arvo_s, r - 4)
+        o.append(f'<line x1="{cx}" y1="{cy}" x2="{xn:.1f}" y2="{yn:.1f}" stroke="#111" stroke-width="3" stroke-linecap="round"/>')
+        o.append(f'<circle cx="{cx}" cy="{cy}" r="5" fill="#111"/>')
+        o.append('</svg>')
+        return "".join(o)
+    m_s = int(hist["markkina"].iloc[-1])
+    ruudut = ""
+    for sg in t["segmentit"]:
+        vj = VJ[sg["vaihe"]]
+        idx = "–" if sg["kaanneindeksi"] is None else f"{sg['kaanneindeksi']}"
+        ruudut += (f"<div class='ruutu v{vj}'><div class='palkki'></div><div class='rn'>{sg['tunnus']} {e(sg['nimi'])}</div>"
+                   f"<div class='ri'>{NUOLI[sg['suunta']] if sg['kaanneindeksi'] is not None else ''} {idx}</div>"
+                   f"<div class='rv'>{'ei dataa' if sg['kaanneindeksi'] is None else e(sg['vaihe'])}</div></div>")
+    merkit = "".join(f"<span class='merkki v{VJ[v['vaihe']]}'>{e(v['nimi'])} {NUOLI[v['suunta']]}</span>" for v in pt.values())
+    yl_n = len(t["ylitykset"])
+    avain = (f"<div class='avain'><span>Viikon muutos <b>{ero:+d}</b></span><span>Kriteeriylityksiä <b>{yl_n}</b></span>"
+             f"<span>Kuolemanristejä <b>{len(kuolema)}</b> / kultaisia <b>{len(kulta)}</b></span>"
+             f"<span>Vahvin signaali <b>{e(ajurit[0]['kohde']) + ' z ' + format(ajurit[0]['z'], '+.1f') if ajurit else '–'}</b></span></div>")
+    kojelauta = (f"<div class='koje'><div class='kv'><div class='kvo'>Koko tekoälymarkkina</div>{mittari(m_s)}"
+                 f"<div class='kvl'>{m['kaanneindeksi']} {NUOLI[m['suunta']]}</div><div class='kvv'>{e(m['vaihe'])}</div></div>"
+                 f"<div class='ko'><div class='ruudut'>{ruudut}</div><div class='merkit'>Perheet: {merkit}</div></div></div>{avain}")
 
     # ---- graafinen indeksiosio ----
     rivit = [("Koko tekoälymarkkina", "markkina", VJ[m["vaihe"]], m["kaanneindeksi"], m["suunta"], m["vaihe"], "", True)]
@@ -729,12 +773,28 @@ body {{ font: 9.5pt/1.35 -apple-system, "Helvetica Neue", Arial, sans-serif; col
 @media print {{ html, body {{ background:#fff; width: 210mm; }} .sivu {{ margin: 0; box-shadow: none; }} }}
 h1 {{ font-size: 15pt; margin: 0 0 1px; }} h2 {{ font-size: 10.5pt; margin: 12px 0 5px; border-bottom: 1.5px solid #111; padding-bottom: 2px; }}
 .meta {{ color:#444; font-size: 8pt; margin-bottom: 8px; }}
+.koje {{ display:flex; gap: 8px; align-items: stretch; }}
+.kv {{ width: 58mm; border: 1.5px solid #111; border-radius: 4px; padding: 4px 6px; text-align:center; }}
+.kvo {{ font-weight:700; font-size: 10pt; }} .kvl {{ font-size: 22pt; font-weight: 800; line-height: 1; margin-top: -4px; }} .kvv {{ font-size: 10pt; }}
+svg .mk {{ font-size: 8px; fill:#333; }}
+.ko {{ flex: 1; display:flex; flex-direction: column; gap: 6px; }}
+.ruudut {{ display:grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }}
+.ruutu {{ border: 1px solid #888; border-radius: 3px; padding: 0 5px 4px; position: relative; overflow: hidden; }}
+.ruutu .palkki {{ height: 6px; margin: 0 -5px 3px; }}
+.ruutu.v1 .palkki {{ background: repeating-linear-gradient(45deg, #111 0 1.5px, #fff 1.5px 4px); }}
+.ruutu.v2 .palkki {{ background: #666; }} .ruutu.v3 .palkki {{ background: #111; }}
+.ruutu.v1, .ruutu.v2, .ruutu.v3 {{ border: 1.5px solid #111; }}
+.rn {{ font-size: 7.5pt; line-height: 1.15; min-height: 2.3em; }} .ri {{ font-size: 15pt; font-weight: 800; line-height: 1.1; }} .rv {{ font-size: 7.5pt; color:#333; }}
+.merkit {{ font-size: 8pt; }} .merkki {{ display:inline-block; border:1px solid #888; border-radius: 10px; padding: 1px 7px; margin: 0 3px 2px 0; }}
+.merkki.v1 {{ border: 1.5px solid #111; font-weight: 700; background: repeating-linear-gradient(45deg, #ddd 0 1.5px, #fff 1.5px 4px); }}
+.merkki.v2, .merkki.v3 {{ border: 1.5px solid #111; font-weight: 700; background:#ccc; }}
+.avain {{ display:flex; justify-content: space-between; gap: 6px; margin-top: 6px; font-size: 8.5pt; border-top: 1px solid #111; border-bottom: 1px solid #111; padding: 3px 2px; }}
 .tilanne {{ border: 1.5px solid #111; border-radius: 4px; padding: 8px 10px; }}
 .tilanne .ots {{ font-size: 12.5pt; font-weight: 700; margin-bottom: 4px; }}
 .tilanne ul {{ margin: 0; padding-left: 16px; }} .tilanne li {{ margin: 1px 0; }}
 table {{ border-collapse: collapse; width:100%; font-size: 8.5pt; }}
 th, td {{ border-bottom:1px solid #d0d0d0; padding:2px 4px; text-align:left; vertical-align:middle; }}
-th {{ color:#444; font-weight:600; }} td.n {{ text-align:right; font-variant-numeric: tabular-nums; white-space: nowrap; }} td.nw {{ white-space: nowrap; }}
+th {{ color:#444; font-weight:600; vertical-align: bottom; }} th.n {{ text-align: right; }} td.n {{ text-align:right; font-variant-numeric: tabular-nums; white-space: nowrap; }} td.nw {{ white-space: nowrap; }}
 table.ind td {{ padding: 1px 4px; }} table.ind td.nimi {{ width: 42mm; }} table.ind td.graf {{ width: 92mm; }}
 table.ind tr.paa td {{ font-weight: 700; border-bottom: 1.5px solid #111; }} td.arvo {{ font-size: 10pt; font-weight: 600; }}
 svg .nolla {{ stroke:#111; stroke-width:.6; }} svg .alue {{ fill:#bdbdbd; }} svg .viiva {{ fill:none; stroke:#111; stroke-width:1; }}
@@ -750,7 +810,7 @@ table.mit td.graf2 {{ width: 48mm; }} table.mit td {{ padding: 1px 4px; }}
 <section class="sivu"><div class="sisus">
 <h1>Käännepiste · heikot signaalit</h1>
 <div class="meta">Data {t['datapaiva']} (USA:n pörssin sulkemiseen asti) · ajettu {e(t['luotu'][:16].replace('T', ' '))} UTC · vain julkista dataa · tarkkailutieto, ei sijoitusneuvontaa</div>
-<div class="tilanne"><div class="ots">{e(otsikko)}</div><ul>{komm_html}</ul></div>
+{kojelauta}
 <h2>Käänneindeksit</h2>
 <table class="ind"><tr><th>Taso</th><th>Viimeiset {n} kauppapäivää &nbsp;|&nbsp; nyt (−100 … 0 … +100)</th><th class="n">Indeksi</th><th>Vaihe</th><th class="n">Perheitä</th></tr>{graf}</table>
 <div class="selite">
@@ -766,6 +826,7 @@ table.mit td.graf2 {{ width: 48mm; }} table.mit td {{ padding: 1px 4px; }}
 </div></section>
 <section class="sivu"><div class="sisus">
 <h1>Käännepiste · erittelyt {t['datapaiva']}</h1>
+<div class="tilanne"><div class="ots">{e(otsikko)}</div><ul>{komm_html}</ul></div>
 <h2>Päivän vaihemuutokset</h2>
 <div class="huom">Kriteeriylitys = segmentti tai markkina nousee tarkkailuun tai ylemmäs tai vaihtaa suuntaa; yrityksellä vaaditaan varoitus.</div>
 <table><tr><th>Taso</th><th>Kohde</th><th>Ennen</th><th>Nyt</th><th>Kriteeriylitys</th></tr>{yl_rivit}</table>
