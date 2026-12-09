@@ -147,8 +147,8 @@ def tekninen(c, v):
     tapahtumat = []
     r20 = risti.iloc[-20:]
     if r20.notna().all() and (r20.diff().fillna(0) != 0).any():
-        tapahtumat.append("kultainen risti (50 pv ka nousi 200 pv ka:n yli)" if r20.iloc[-1] > 0
-                          else "kuoleman risti (50 pv ka laski 200 pv ka:n alle)")
+        tapahtumat.append("kultainen risti (50 pv ka > 200 pv ka)" if r20.iloc[-1] > 0
+                          else "kuoleman risti (50 pv ka < 200 pv ka)")
     m5 = np.sign(macd_ero.iloc[-6:])
     if (m5.diff().fillna(0) != 0).any():
         tapahtumat.append("MACD kääntyi ylös" if m5.iloc[-1] > 0 else "MACD kääntyi alas")
@@ -519,107 +519,188 @@ def main():
 
 
 # ---------- A4-raportti ----------
-def pikkukaavio(arvot, paivat, otsikko, leveys=220, korkeus=70):
-    """Yksi pieni aikasarja: käänneindeksi -100..100 (etumerkki = suunta)."""
-    pad_l, pad_r, pad_t, pad_b = 26, 6, 16, 14
-    w, h = leveys - pad_l - pad_r, korkeus - pad_t - pad_b
-    n = len(arvot)
-    def y(v): return pad_t + h / 2 - (v / 100) * (h / 2)
-    def x(i): return pad_l + w * i / max(n - 1, 1)
-    osat = [f'<svg viewBox="0 0 {leveys} {korkeus}" width="{leveys}" height="{korkeus}" role="img" '
-            f'aria-label="{html.escape(otsikko)}">',
-            f'<text x="2" y="10" class="ot">{html.escape(otsikko)}</text>']
-    for v, lab in ((100, "+100"), (0, "0"), (-100, "−100")):
-        osat.append(f'<line x1="{pad_l}" x2="{pad_l + w}" y1="{y(v):.1f}" y2="{y(v):.1f}" class="{"nolla" if v == 0 else "ruud"}"/>'
-                    f'<text x="{pad_l - 3}" y="{y(v) + 3:.1f}" class="ak" text-anchor="end">{lab}</text>')
-    if all(a is None or (isinstance(a, float) and math.isnan(a)) for a in arvot):
-        osat.append(f'<text x="{pad_l + w / 2}" y="{pad_t + h / 2 + 3}" class="ak" text-anchor="middle">ei dataa v0:ssa</text>')
+KYNTTILAT = ("nieleva", "vasara", "tähdenlento", "doji")
+
+
+def _luku(v):
+    return None if v is None or (isinstance(v, float) and math.isnan(v)) else float(v)
+
+
+def rivikaavio(arvot, vaihe, leveys=330, korkeus=44):
+    """Yhden rivin grafiikka: 130 pv aikasarja (alue nollasta) + nykytilan palkki asteikolla −100…+100.
+    Mustavalkotulostettava: suunta = paikka nollaviivan ylä/alapuolella, vaihe = palkin täyttö."""
+    sw, gx, gw = 200, 214, 116   # aikasarjan leveys, palkin alku ja leveys
+    h = korkeus - 4
+    y0 = 2 + h / 2
+    def y(v): return y0 - (v / 100) * (h / 2)
+    o = [f'<svg viewBox="0 0 {leveys} {korkeus}" width="100%" height="{korkeus}" preserveAspectRatio="none">']
+    o.append(f'<line x1="0" x2="{sw}" y1="{y0}" y2="{y0}" class="nolla"/>')
+    vals = [_luku(v) for v in arvot]
+    if all(v is None for v in vals):
+        o.append(f'<line x1="0" x2="{sw}" y1="{y0}" y2="{y0}" stroke="#bbb" stroke-dasharray="2 3"/>')
     else:
-        pts = " ".join(f"{x(i):.1f},{y(v):.1f}" for i, v in enumerate(arvot) if v is not None and not (isinstance(v, float) and math.isnan(v)))
-        osat.append(f'<polyline points="{pts}" class="viiva"/>')
-        vi = arvot[-1]
-        osat.append(f'<circle cx="{x(n - 1):.1f}" cy="{y(vi):.1f}" r="2.5" class="piste"><title>{paivat[-1]}: {vi:+.0f}</title></circle>')
-    osat.append(f'<text x="{pad_l}" y="{korkeus - 2}" class="ak">{paivat[0]}</text>'
-                f'<text x="{pad_l + w}" y="{korkeus - 2}" class="ak" text-anchor="end">{paivat[-1]}</text></svg>')
-    return "".join(osat)
+        n = len(vals)
+        pts = [(sw * i / max(n - 1, 1), y(v if v is not None else 0)) for i, v in enumerate(vals)]
+        alue = f"0,{y0} " + " ".join(f"{x:.1f},{yy:.1f}" for x, yy in pts) + f" {sw},{y0}"
+        o.append(f'<polygon points="{alue}" class="alue"/>')
+        o.append('<polyline points="' + " ".join(f"{x:.1f},{yy:.1f}" for x, yy in pts) + '" class="viiva"/>')
+    # nykytilan palkki
+    cx = gx + gw / 2
+    o.append(f'<rect x="{gx}" y="{y0 - 7}" width="{gw}" height="14" class="kehys"/>')
+    o.append(f'<line x1="{cx}" x2="{cx}" y1="{y0 - 9}" y2="{y0 + 9}" class="keski"/>')
+    v = _luku(vals[-1]) if vals else None
+    if v:
+        w = abs(v) / 100 * gw / 2
+        x = cx if v > 0 else cx - w
+        luokka = {1: "tark", 2: "varo", 3: "vahv"}.get(vaihe, "tark")
+        o.append(f'<rect x="{x:.1f}" y="{y0 - 6}" width="{w:.1f}" height="12" class="{luokka}"/>')
+    o.append('</svg>')
+    return "".join(o)
 
 
 def tee_raportti(t, hist, conf, julkaistu):
     e = html.escape
-    paivat = hist["paiva"].tolist()
-    kaaviot = [pikkukaavio(hist["markkina"].astype(float).tolist(), paivat, "Koko tekoälymarkkina")]
-    for s in conf["segmentit"]:
-        kaaviot.append(pikkukaavio(hist[f"seg{s['id']}"].astype(float).tolist(), paivat, f"{s['id']} {s['nimi']}"))
-    seg_rivit = "".join(
-        f"<tr><td>{s['tunnus']}</td><td>{e(s['nimi'])}</td><td class='n'>{'' if s['kaanneindeksi'] is None else s['kaanneindeksi']}</td>"
-        f"<td>{e(s['suunta'])}</td><td>{e(s['vaihe'])}</td><td class='n'>{s['kattavuus']}</td></tr>" for s in t["segmentit"])
-    yl = t["ylitykset"]
-    yl_rivit = "".join(f"<tr><td>{e(y['taso'])}</td><td>{e(y['kohde'])}</td><td>{e(y['ennen'])}</td><td>{e(y['jalkeen'])}</td><td>{'kyllä' if y in yl else ''}</td></tr>" for y in t["vaihemuutokset"]) \
-        or "<tr><td colspan='5'>Ei vaihemuutoksia edelliseen kauppapäivään.</td></tr>"
-    aktiiviset = [s for s in t["segmenttisignaalit"] if s["vaihe"] != "neutraali"]
-    aktiiviset += [dict(sig, kohde=f"{x['ticker']} (ETF, koko markkina)") for x in t["etf"] if x["segmentit"] == "koko markkina" for sig in x["signaalit"] if sig["vaihe"] != "neutraali"]
-    aktiiviset += [dict(sig, kohde=y["nimi"]) for y in t["yhtiot"] for sig in y["signaalit"] if sig["vaihe"] != "neutraali"]
-    sig_rivit = "".join(
-        f"<tr><td>{e(s.get('kohde') or 'Segmentti ' + str(s.get('segmentti')))}</td><td>{s['perhe']}</td><td>{e(s['nimi'] or '')}</td>"
-        f"<td class='n'>{'' if s['z'] is None else f'{s['z']:+.1f}'}</td><td>{e(s['suunta'])}</td><td>{'poikkeama' if s['syy'] == 'poikkeama' else 'muutosvauhti kääntyi'}</td>"
-        f"<td><a href='{e(s['lahde'])}'>lähde</a></td></tr>" for s in aktiiviset) \
-        or "<tr><td colspan='7'>Ei tarkkailussa olevia signaaleja.</td></tr>"
-    def pros(v): return "" if v is None else f"{v:+.0f} %"
-    ta_rivit = "".join(
-        f"<tr><td>{e(x['nimi'] if 'isin' in x else x['ticker'] + ' (ETF)')}</td><td>{e(x['tekninen']['trendi'] or '')}</td>"
-        f"<td class='n'>{x['tekninen']['rsi14']:.0f}</td><td class='n'>{pros(x['tekninen']['etaisyys_52vk_huipusta'])}</td>"
-        f"<td>{e('; '.join(x['tekninen']['tapahtumat']))}</td></tr>"
-        for x in t["yhtiot"] + t["etf"] if x.get("tekninen") and x["tekninen"]["tapahtumat"]) \
-        or "<tr><td colspan='5'>Ei teknisiä tapahtumia.</td></tr>"
+    VJ = {"neutraali": 0, "tarkkailu": 1, "varoitus": 2, "vahvistettu": 3}
+    NUOLI = {"ylös": "▲", "alas": "▼", "neutraali": "–"}
     m = t["markkina"]
+    n = len(hist)
+    viikko = hist.iloc[-6] if n > 6 else hist.iloc[0]
+
+    # ---- päivän tilanne (koodin muodostama, sääntöpohjainen teksti) ----
+    seg_akt = [s for s in t["segmentit"] if VJ[s["vaihe"]] >= 1]
+    if m["vaihe"] == "neutraali":
+        otsikko = "Ei käänteen merkkejä koko tekoälymarkkinassa."
+    else:
+        otsikko = (f"Koko tekoälymarkkina: {m['vaihe']}, suunta {m['suunta']} "
+                   f"(käänneindeksi {m['kaanneindeksi']}/100).")
+    kommentit = []
+    if seg_akt:
+        kommentit.append(f"{len(seg_akt)}/7 segmenttiä on tarkkailussa tai ylempänä: " +
+                         ", ".join(f"{s['nimi']} {NUOLI[s['suunta']]}" for s in seg_akt) + ".")
+    varo = [s for s in t["segmentit"] if VJ[s["vaihe"]] >= 2]
+    kommentit.append("Varoitustasolla: " + (", ".join(s["nimi"] for s in varo) if varo else
+                     "ei yhtään segmenttiä (vaatii vähintään 3 indikaattoriperhettä samaan suuntaan).") )
+    pt = m.get("perhetilat", {})
+    if pt:
+        kommentit.append("Perheet koko markkinassa: " + "; ".join(
+            f"{v['nimi']} {v['vaihe'] if v['vaihe'] != 'neutraali' else 'neutraali'}"
+            + (f" {NUOLI[v['suunta']]}" if v['suunta'] != 'neutraali' else "") for v in pt.values()) + ".")
+    ero = int(hist["markkina"].iloc[-1] - viikko["markkina"])
+    kommentit.append(f"Viikossa markkinan indeksi muuttui {ero:+d} pistettä (etumerkillinen asteikko, − = alas).")
+    kaikki = [dict(s, kohde=f"Segmentti {s.get('segmentti')}") for s in t["segmenttisignaalit"]] + \
+             [dict(sig, kohde=f"{x['ticker']} (ETF)") for x in t["etf"] for sig in x["signaalit"]] + \
+             [dict(sig, kohde=y["nimi"]) for y in t["yhtiot"] for sig in y["signaalit"]]
+    nahty, ajurit = set(), []
+    for s in sorted([s for s in kaikki if s["vaihe"] != "neutraali" and s["z"] is not None], key=lambda s: -abs(s["z"])):
+        if s["tunnus"] in nahty:
+            continue
+        nahty.add(s["tunnus"])
+        ajurit.append(s)
+    if ajurit:
+        kommentit.append("Voimakkaimmat signaalit: " + "; ".join(
+            f"{e(s['nimi'].split(' (')[0] if s['nimi'] else s['tunnus'])} (z {s['z']:+.1f})" for s in ajurit[:4]) + ".")
+    ta = t["yhtiot"] + t["etf"]
+    kuolema = [x["ticker"] for x in ta if x.get("tekninen") and any("kuoleman risti" in a for a in x["tekninen"]["tapahtumat"])]
+    kulta = [x["ticker"] for x in ta if x.get("tekninen") and any("kultainen risti" in a for a in x["tekninen"]["tapahtumat"])]
+    if kuolema or kulta:
+        kommentit.append(f"Tekninen kuva: kuolemanristi 20 pv sisällä {len(kuolema)} kohteella"
+                         + (f" ({', '.join(kuolema[:8])})" if kuolema else "")
+                         + f", kultainen risti {len(kulta)}" + (f" ({', '.join(kulta)})" if kulta else "") + ".")
+    yl = t["ylitykset"]
+    kommentit.append(f"Kriteeriylityksiä {len(yl)}: " + ("syöte " + julkaistu + " tehty." if julkaistu else "syötettä ei tehty."))
+    komm_html = "".join(f"<li>{c}</li>" for c in kommentit)
+
+    # ---- graafinen indeksiosio ----
+    rivit = [("Koko tekoälymarkkina", "markkina", VJ[m["vaihe"]], m["kaanneindeksi"], m["suunta"], m["vaihe"], "", True)]
+    for s in t["segmentit"]:
+        rivit.append((f"{s['tunnus']} {s['nimi']}", f"seg{s['tunnus']}", VJ[s["vaihe"]], s["kaanneindeksi"],
+                      s["suunta"], s["vaihe"], s["kattavuus"], False))
+    graf = ""
+    for nimi, sar, vj, idx, su, va, kat, paa in rivit:
+        arvo = "ei dataa" if idx is None else f"{idx} {NUOLI[su]}"
+        graf += (f"<tr class='{'paa' if paa else ''}'><td class='nimi'>{e(nimi)}</td>"
+                 f"<td class='graf'>{rivikaavio(hist[sar].astype(float).tolist(), vj)}</td>"
+                 f"<td class='n arvo'>{arvo}</td><td>{e(va)}</td><td class='n'>{kat}</td></tr>")
+
+    # ---- yksityiskohdat ----
+    mu = t["vaihemuutokset"]
+    yl_rivit = "".join(f"<tr><td>{e(y['taso'])}</td><td>{e(y['kohde'])}</td><td>{e(y['ennen'])}</td><td>{e(y['jalkeen'])}</td><td>{'kyllä' if y in yl else ''}</td></tr>" for y in mu) \
+        or "<tr><td colspan='5'>Ei vaihemuutoksia edelliseen kauppapäivään.</td></tr>"
+    sig_rivit = "".join(
+        f"<tr><td>{e(s['kohde'])}</td><td>{s['perhe']}</td><td>{e(s['nimi'] or '')}</td>"
+        f"<td class='n'>{s['z']:+.1f}</td><td class='nw'>{NUOLI[s['suunta']]} {e(s['suunta'])}</td>"
+        f"<td>{'poikkeama' if s['syy'] == 'poikkeama' else 'muutosvauhti kääntyi'}</td><td><a href='{e(s['lahde'])}'>lähde</a></td></tr>"
+        for s in ajurit) or "<tr><td colspan='7'>Ei tarkkailussa olevia signaaleja.</td></tr>"
+    def pros(v): return "" if v is None else f"{v:+.0f} %"
+    ta_rivit = ""
+    for x in ta:
+        tk = x.get("tekninen")
+        if not tk or not tk["tapahtumat"]:
+            continue
+        kyn = [a for a in tk["tapahtumat"] if any(k in a for k in KYNTTILAT)]
+        muut = [a for a in tk["tapahtumat"] if a not in kyn]
+        ta_rivit += (f"<tr><td>{e(x['nimi'] if 'isin' in x else x['ticker'] + ' (ETF)')}</td><td class='nw'>{NUOLI.get(tk['trendi'] or 'neutraali')} {e(tk['trendi'] or '')}</td>"
+                     f"<td class='n'>{tk['rsi14']:.0f}</td><td class='n'>{pros(tk['etaisyys_52vk_huipusta'])}</td>"
+                     f"<td>{e('; '.join(muut))}</td><td>{e('; '.join(kyn)) or '–'}</td></tr>")
+    ta_rivit = ta_rivit or "<tr><td colspan='6'>Ei teknisiä tapahtumia.</td></tr>"
+    n_kyn = sum(1 for x in ta if x.get("tekninen") for a in x["tekninen"]["tapahtumat"] if any(k in a for k in KYNTTILAT))
+
     return f"""<!DOCTYPE html><html lang="fi"><head><meta charset="utf-8">
 <title>Käännepiste {t['datapaiva']}</title>
 <style>
 @page {{ size: A4; margin: 0; }}
 html, body {{ margin: 0; padding: 0; }}
-body {{ font: 9.5pt/1.35 -apple-system, "Helvetica Neue", Arial, sans-serif; color:#1f2328; background:#e9ecef; }}
+body {{ font: 9.5pt/1.35 -apple-system, "Helvetica Neue", Arial, sans-serif; color:#111; background:#e9ecef; }}
 .sivu {{ width: 210mm; height: 296mm; padding: 12mm; box-sizing: border-box; overflow: hidden; background: #fff;
          margin: 8mm auto; box-shadow: 0 1px 4px rgba(0,0,0,.2); page-break-after: always; break-after: page; }}
 .sivu:last-of-type {{ page-break-after: auto; break-after: auto; }}
 .sisus {{ width: 186mm; }}
 @media print {{ html, body {{ background:#fff; width: 210mm; }} .sivu {{ margin: 0; box-shadow: none; }} }}
-.grid svg {{ width: 100%; height: auto; }}
-tr {{ break-inside: avoid; }} h2 {{ break-after: avoid; }}
-h1 {{ font-size: 15pt; margin: 0 0 2px; }} h2 {{ font-size: 10.5pt; margin: 10px 0 4px; }}
-.meta {{ color:#59636e; font-size: 8.5pt; }}
-.tiili {{ display:inline-block; border:1px solid #d0d7de; border-radius:6px; padding:6px 10px; margin:6px 8px 0 0; }}
-.tiili b {{ font-size: 16pt; display:block; }}
-.grid {{ display:grid; grid-template-columns: repeat(3, 1fr); gap: 4px 8px; }}
-svg .ot {{ font-size: 8px; font-weight:600; fill:#1f2328; }} svg .ak {{ font-size: 6.5px; fill:#59636e; }}
-svg .ruud {{ stroke:#eaeef2; stroke-width:.6; }} svg .nolla {{ stroke:#8c959f; stroke-width:.6; }}
-svg .viiva {{ fill:none; stroke:#2f5fa7; stroke-width:1.5; stroke-linejoin:round; }} svg .piste {{ fill:#2f5fa7; stroke:#fff; stroke-width:1; }}
+h1 {{ font-size: 15pt; margin: 0 0 1px; }} h2 {{ font-size: 10.5pt; margin: 12px 0 5px; border-bottom: 1.5px solid #111; padding-bottom: 2px; }}
+.meta {{ color:#444; font-size: 8pt; margin-bottom: 8px; }}
+.tilanne {{ border: 1.5px solid #111; border-radius: 4px; padding: 8px 10px; }}
+.tilanne .ots {{ font-size: 12.5pt; font-weight: 700; margin-bottom: 4px; }}
+.tilanne ul {{ margin: 0; padding-left: 16px; }} .tilanne li {{ margin: 2px 0; }}
 table {{ border-collapse: collapse; width:100%; font-size: 8.5pt; }}
-th, td {{ border-bottom:1px solid #eaeef2; padding:2px 4px; text-align:left; vertical-align:top; }}
-th {{ color:#59636e; font-weight:600; }} td.n {{ text-align:right; font-variant-numeric: tabular-nums; }}
-.huom {{ font-size: 8pt; color:#59636e; }}
+th, td {{ border-bottom:1px solid #d0d0d0; padding:2px 4px; text-align:left; vertical-align:middle; }}
+th {{ color:#444; font-weight:600; }} td.n {{ text-align:right; font-variant-numeric: tabular-nums; white-space: nowrap; }} td.nw {{ white-space: nowrap; }}
+table.ind td {{ padding: 1px 4px; }} table.ind td.nimi {{ width: 42mm; }} table.ind td.graf {{ width: 92mm; }}
+table.ind tr.paa td {{ font-weight: 700; border-bottom: 1.5px solid #111; }} td.arvo {{ font-size: 10pt; font-weight: 600; }}
+svg .nolla {{ stroke:#111; stroke-width:.6; }} svg .alue {{ fill:#bdbdbd; }} svg .viiva {{ fill:none; stroke:#111; stroke-width:1; }}
+svg .ak {{ font-size: 7px; fill:#555; }} svg .kehys {{ fill:#fff; stroke:#999; stroke-width:.6; }} svg .keski {{ stroke:#111; stroke-width:1; }}
+svg .tark {{ fill: url(#viiru); stroke:#111; stroke-width:.8; }} svg .varo {{ fill:#555; stroke:#111; stroke-width:.8; }} svg .vahv {{ fill:#111; }}
+.selite {{ display:grid; grid-template-columns: 1fr 1fr; gap: 4px 14px; font-size: 8pt; color:#222; margin-top: 6px; }}
+.selite b {{ color:#111; }}
+.huom {{ font-size: 8pt; color:#444; margin: 0 0 4px; }}
 </style></head><body>
+<svg width="0" height="0" style="position:absolute"><defs><pattern id="viiru" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="4" height="4" fill="#fff"/><line x1="0" y1="0" x2="0" y2="4" stroke="#111" stroke-width="1.4"/></pattern></defs></svg>
 <section class="sivu"><div class="sisus">
 <h1>Käännepiste · heikot signaalit</h1>
-<div class="meta">Data {t['datapaiva']} (Yhdysvaltain pörssin sulkemiseen asti) · ajo {e(t['luotu'])} UTC · vain julkista dataa · tarkkailutieto, ei sijoitusneuvontaa</div>
-<div class="tiili">Koko markkinan käänneindeksi<b>{m['kaanneindeksi']}</b>{e(m['suunta'])} · {e(m['vaihe'])}</div>
-<div class="tiili">Kriteeriylityksiä<b>{len(yl)}</b>{'syöte ' + e(julkaistu) if julkaistu else 'ei syötettä'}</div>
-<h2>Käänneindeksi aikasarjana ({len(paivat)} kauppapäivää)</h2>
-<div class="huom">Asteikko −100…+100: luku kertoo, kuinka suuri osa lasketuista indikaattoriperheistä on tarkkailussa samaan suuntaan; etumerkki on suunta (+ ylös, − alas).</div>
-<div class="grid">{''.join(kaaviot)}</div>
-<h2>Segmentit</h2>
-<table><tr><th>#</th><th>Segmentti</th><th>Indeksi</th><th>Suunta</th><th>Vaihe</th><th>Perheitä laskettu</th></tr>{seg_rivit}</table>
-<h2>Päivän vaihemuutokset</h2>
-<table><tr><th>Taso</th><th>Kohde</th><th>Ennen</th><th>Nyt</th><th>Kriteeriylitys</th></tr>{yl_rivit}</table>
-<h2>Tarkkailussa olevat signaalit</h2>
-<table><tr><th>Kohde</th><th>Perhe</th><th>Signaali</th><th>z</th><th>Suunta</th><th>Peruste</th><th>Lähde</th></tr>{sig_rivit}</table>
+<div class="meta">Data {t['datapaiva']} (USA:n pörssin sulkemiseen asti) · ajettu {e(t['luotu'][:16].replace('T', ' '))} UTC · vain julkista dataa · tarkkailutieto, ei sijoitusneuvontaa</div>
+<div class="tilanne"><div class="ots">{e(otsikko)}</div><ul>{komm_html}</ul></div>
+<h2>Käänneindeksit</h2>
+<table class="ind"><tr><th>Taso</th><th>Viimeiset {n} kauppapäivää &nbsp;|&nbsp; nyt (−100 … 0 … +100)</th><th class="n">Indeksi</th><th>Vaihe</th><th class="n">Perheitä</th></tr>{graf}</table>
+<div class="selite">
+<div><b>Käänneindeksi 0–100</b> kertoo, kuinka suuri osa lasketuista indikaattoriperheistä on tarkkailussa samaan suuntaan. Grafiikassa nollaviivan yläpuoli = käänne ylös, alapuoli = käänne alas. ▲ ylös, ▼ alas.</div>
+<div><b>Palkki</b> näyttää nykytilan: tyhjä = neutraali, viivoitettu = tarkkailu, harmaa = varoitus, musta = vahvistettu. Perheitä = laskettuja perheitä / segmentin perheistä.</div>
+<div><b>Tarkkailu:</b> indikaattori yli 2 keskihajontaa omasta 3 v historiastaan tai sen muutosvauhti kääntynyt ja pysynyt 5 pv.</div>
+<div><b>Varoitus:</b> vähintään 3 perhettä tarkkailussa samaan suuntaan. <b>Vahvistettu:</b> varoitus pysynyt 20 kauppapäivää ja kurssitrendi kääntynyt samaan suuntaan. Koko markkina: varoitus, kun ≥ 3 segmenttiä varoituksessa.</div>
+</div>
 </div></section>
 <section class="sivu"><div class="sisus">
-<h1>Käännepiste · liite {t['datapaiva']}</h1>
-<h2>Tekninen analyysi: päivän tapahtumat</h2>
-<div class="huom">Ristit 20 kauppapäivän, MACD-käänteet 5 kauppapäivän sisältä. Trendi = kurssi 200 pv keskiarvon ylä- tai alapuolella. Tekninen analyysi on myöhään reagoiva: trendiä käytetään vahvistusvaiheessa, volyymipiikki voi nostaa yhtiön tarkkailuun, RSI, ristit ja kynttiläkuviot (päiväkynttilät; edellyttää yli 3 %:n 10 pv trendiä, doji yli 6 %:n) ovat taustatietoa.</div>
-<table><tr><th>Kohde</th><th>Trendi</th><th>RSI</th><th>52 vk huipusta</th><th>Tapahtumat</th></tr>{ta_rivit}</table>
+<h1>Käännepiste · erittelyt {t['datapaiva']}</h1>
+<h2>Päivän vaihemuutokset</h2>
+<div class="huom">Kriteeriylitys = segmentti tai markkina nousee tarkkailuun tai ylemmäs tai vaihtaa suuntaa; yrityksellä vaaditaan varoitus.</div>
+<table><tr><th>Taso</th><th>Kohde</th><th>Ennen</th><th>Nyt</th><th>Kriteeriylitys</th></tr>{yl_rivit}</table>
+<h2>Tarkkailussa olevat signaalit (voimakkain ensin)</h2>
+<table><tr><th>Kohde</th><th>Perhe</th><th>Signaali</th><th class="n">z</th><th>Suunta</th><th>Peruste</th><th>Lähde</th></tr>{sig_rivit}</table>
 <h2>Kattavuus ja rajoitukset (v0)</h2>
-<div class="huom">Lasketut perheet: 4 Rahoitus (FRED, ICE BofA -luottoriskilisät), 9 Markkinasentimentti (VIX ja VIX/VIX3M, Yahoo Finance) ja 5 Markkinan sisäinen rakenne (Yahoo Finance päiväkurssit). Perheet 1–3 ja 6–8 eivät ole vielä mukana, joten segmentit 1 ja 2 jäävät ilman dataa, ja varoitus (vähintään 3 perhettä samaan suuntaan) on mahdollinen vain segmenteissä 5 ja 7. Kynnykset (|z| &gt; 2, muutosvauhdin merkin vaihto pysynyt 5 pv) ovat kalibroimattomia ehdotuksia. Perheeseen 5 kuuluvat myös AI-ETF:t: AIQ, BOTZ, CHAT ja ARTY koko markkinan tasolla, SMH ja SOXX infrassa, IGV sovelluksissa ja GRID energiassa. Ei-USD-osakkeiden suhteellinen vahvuus sisältää valuuttavaikutuksen. {' '.join(e(h) for h in t['huomiot'])}</div>
+<div class="huom">Lasketut perheet: 4 Rahoitus (FRED, ICE BofA -luottoriskilisät), 5 Markkinan sisäinen rakenne (Yahoo Finance päiväkurssit, 36 yhtiötä ja 8 AI-ETF:ää: AIQ, BOTZ, CHAT, ARTY koko markkinassa, SMH ja SOXX infrassa, IGV sovelluksissa, GRID energiassa) ja 9 Markkinasentimentti (VIX, VIX/VIX3M). Perheet 1–3 ja 6–8 puuttuvat vielä, joten segmenteissä 1 ja 2 ei ole dataa ja varoitus on mahdollinen vain segmenteissä 5 ja 7. Kynnykset ovat kalibroimattomia. Ei-USD-osakkeiden suhteellinen vahvuus sisältää valuuttavaikutuksen. {' '.join(e(h) for h in t['huomiot'])}</div>
+</div></section>
+<section class="sivu"><div class="sisus">
+<h1>Käännepiste · tekninen analyysi {t['datapaiva']}</h1>
+<div class="huom">Ristit 20 ja MACD-käänteet 5 kauppapäivän sisältä; trendi = kurssi 200 pv keskiarvon ylä- tai alapuolella. Kynttilät viimeiseltä päiväkynttilältä, vain jos edeltävä 10 pv trendi on yli 3 % (doji yli 6 %). Kynttiläkuvioita tänään: {n_kyn}. Tekninen analyysi on taustatietoa; volyymipiikki voi nostaa yhtiön tarkkailuun.</div>
+<table><tr><th>Kohde</th><th>Trendi</th><th class="n">RSI</th><th class="n">52 vk huipusta</th><th>Ristit, MACD, RSI, volyymi</th><th>Kynttilä</th></tr>{ta_rivit}</table>
 </div></section>
 <script id="sovitus">
 document.querySelectorAll('.sivu .sisus').forEach(function (el) {{
